@@ -132,6 +132,70 @@ class TestGeminiVideoConfig:
         assert data["parameters"]["durationSeconds"] == 8
         assert data["parameters"]["resolution"] == "1080p"
 
+    def test_transform_video_create_request_image_goes_into_instance(self):
+        """
+        Regression test for https://github.com/BerriAI/litellm/issues/29498
+
+        The image-to-video reference image must live in ``instances[].image``,
+        matching the Vertex/Veo request shape. Previously it leaked into
+        ``parameters`` because ``image`` was left in ``params_copy``.
+        """
+        prompt = "Animate this image"
+        api_base = "https://generativelanguage.googleapis.com/v1beta/models/veo-3.0-generate-preview:predictLongRunning"
+        image = {"bytesBase64Encoded": "abc123", "mimeType": "image/jpeg"}
+
+        data, files, url = self.config.transform_video_create_request(
+            model="veo-3.0-generate-preview",
+            prompt=prompt,
+            api_base=api_base,
+            video_create_optional_request_params={
+                "image": image,
+                "durationSeconds": 4,
+            },
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        instance = data["instances"][0]
+        # Image belongs in the instance, alongside the prompt.
+        assert instance["prompt"] == prompt
+        assert instance["image"] == image
+
+        # Image must NOT appear in parameters.
+        assert "image" not in data.get("parameters", {})
+        # Other parameters are untouched.
+        assert data["parameters"]["durationSeconds"] == 4
+
+    def test_transform_video_create_request_file_like_image_into_instance(self):
+        """
+        A binary file-like image is base64-encoded and placed in the instance,
+        not in parameters (regression for #29498).
+        """
+        import io
+
+        prompt = "Animate this image"
+        api_base = "https://generativelanguage.googleapis.com/v1beta/models/veo-3.0-generate-preview:predictLongRunning"
+        image_file = io.BytesIO(b"\xff\xd8\xff\xe0fakejpeg")
+
+        with patch(
+            "litellm.llms.gemini.videos.transformation.ImageEditRequestUtils.get_image_content_type",
+            return_value="image/jpeg",
+        ):
+            data, files, url = self.config.transform_video_create_request(
+                model="veo-3.0-generate-preview",
+                prompt=prompt,
+                api_base=api_base,
+                video_create_optional_request_params={"image": image_file},
+                litellm_params=GenericLiteLLMParams(),
+                headers={},
+            )
+
+        instance = data["instances"][0]
+        assert instance["prompt"] == prompt
+        assert instance["image"]["mimeType"] == "image/jpeg"
+        assert "bytesBase64Encoded" in instance["image"]
+        assert "image" not in data.get("parameters", {})
+
     def test_map_openai_params(self):
         """Test parameter mapping from OpenAI format to Veo format."""
         openai_params = {

@@ -279,9 +279,19 @@ class GeminiVideoConfig(BaseVideoConfig):
 
         params_copy = video_create_optional_request_params.copy()
 
+        # The image-to-video reference image belongs in the instance
+        # (``instances[].image``), not in ``parameters``. See
+        # https://github.com/BerriAI/litellm/issues/29498.
         if "image" in params_copy and params_copy["image"] is not None:
-            image_data = _convert_image_to_gemini_format(params_copy["image"])
-            params_copy["image"] = image_data
+            image = params_copy.pop("image")
+            if isinstance(image, dict):
+                # Already in Gemini format, e.g.
+                # {"bytesBase64Encoded": "...", "mimeType": "..."}.
+                image_data = image
+            else:
+                # File-like object — encode to base64.
+                image_data = _convert_image_to_gemini_format(image)
+            instance["image"] = image_data
 
         parameters = GeminiVideoGenerationParameters(**params_copy)
 
