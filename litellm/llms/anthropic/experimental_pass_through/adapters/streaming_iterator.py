@@ -1,5 +1,6 @@
 # What is this?
 ## Translates OpenAI call to Anthropic `/v1/messages` format
+import itertools
 import json
 import traceback
 from collections import deque
@@ -52,6 +53,10 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
     holding_stop_reason_chunk: Optional[Any] = None
     queued_usage_chunk: bool = False
     current_content_block_index: int = 0
+    # Set when the first chunk has been peeked to emit the initial
+    # content_block_start; the loop must not treat that same chunk as the
+    # start of a *new* block (which would double-emit, e.g. for tool_use).
+    skip_new_block_for_first_chunk: bool = False
 
     def __init__(
         self,
@@ -315,12 +320,26 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
             if self.sent_content_block_start is False:
                 self.sent_content_block_start = True
                 self.sent_content_block_finish = False
+                # Peek the first chunk so the initial content_block_start carries
+                # the real block type (text / thinking / tool_use). The chunk is
+                # chained back onto the stream so its delta is emitted next.
+                first_chunk = next(self.completion_stream, None)
+                if first_chunk is None or first_chunk == "None":
+                    # Empty stream: fall back to an (empty) text block start.
+                    self.chunk_queue.append(
+                        {
+                            "type": "content_block_start",
+                            "index": self.current_content_block_index,
+                            "content_block": {"type": "text", "text": ""},
+                        }
+                    )
+                    return self.chunk_queue.popleft()
+                self.completion_stream = itertools.chain(
+                    [first_chunk], self.completion_stream
+                )
+                self.skip_new_block_for_first_chunk = True
                 self.chunk_queue.append(
-                    {
-                        "type": "content_block_start",
-                        "index": self.current_content_block_index,
-                        "content_block": {"type": "text", "text": ""},
-                    }
+                    self._initial_content_block_start_event(first_chunk)
                 )
                 return self.chunk_queue.popleft()
 
@@ -329,6 +348,12 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
                     raise Exception
 
                 should_start_new_block = self._should_start_new_content_block(chunk)
+                is_peeked_first_chunk = self.skip_new_block_for_first_chunk
+                if self.skip_new_block_for_first_chunk:
+                    # This is the peeked first chunk; its block was already
+                    # started by the initial content_block_start event.
+                    self.skip_new_block_for_first_chunk = False
+                    should_start_new_block = False
                 if should_start_new_block:
                     self._increment_content_block_index()
 
@@ -353,6 +378,14 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
                         else None
                     ),
                 )
+
+                if is_peeked_first_chunk and self._is_empty_input_json_delta(
+                    processed_chunk
+                ):
+                    # The first tool_use chunk carried only the name/id (empty
+                    # args); the content_block_start already conveyed the block,
+                    # so there is no input_json_delta to emit yet.
+                    continue
 
                 # Check if this is a usage chunk and we have a held stop_reason chunk
                 if will_merge_into_held:
@@ -562,12 +595,29 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
             if self.sent_content_block_start is False:
                 self.sent_content_block_start = True
                 self.sent_content_block_finish = False
+                # Peek the first chunk so the initial content_block_start carries
+                # the real block type (text / thinking / tool_use). The chunk is
+                # chained back onto the stream so its delta is emitted next.
+                first_chunk = None
+                async for chunk in self.completion_stream:
+                    first_chunk = chunk
+                    break
+                if first_chunk is None or first_chunk == "None":
+                    # Empty stream: fall back to an (empty) text block start.
+                    self.chunk_queue.append(
+                        {
+                            "type": "content_block_start",
+                            "index": self.current_content_block_index,
+                            "content_block": {"type": "text", "text": ""},
+                        }
+                    )
+                    return self.chunk_queue.popleft()
+                self.completion_stream = self._achain_first(
+                    first_chunk, self.completion_stream
+                )
+                self.skip_new_block_for_first_chunk = True
                 self.chunk_queue.append(
-                    {
-                        "type": "content_block_start",
-                        "index": self.current_content_block_index,
-                        "content_block": {"type": "text", "text": ""},
-                    }
+                    self._initial_content_block_start_event(first_chunk)
                 )
                 return self.chunk_queue.popleft()
 
@@ -577,6 +627,12 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
 
                 # Check if we need to start a new content block
                 should_start_new_block = self._should_start_new_content_block(chunk)
+                is_peeked_first_chunk = self.skip_new_block_for_first_chunk
+                if self.skip_new_block_for_first_chunk:
+                    # This is the peeked first chunk; its block was already
+                    # started by the initial content_block_start event.
+                    self.skip_new_block_for_first_chunk = False
+                    should_start_new_block = False
                 if should_start_new_block:
                     self._increment_content_block_index()
 
@@ -601,6 +657,14 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
                         else None
                     ),
                 )
+
+                if is_peeked_first_chunk and self._is_empty_input_json_delta(
+                    processed_chunk
+                ):
+                    # The first tool_use chunk carried only the name/id (empty
+                    # args); the content_block_start already conveyed the block,
+                    # so there is no input_json_delta to emit yet.
+                    continue
 
                 # Check if this is a usage chunk and we have a held stop_reason chunk
                 if will_merge_into_held:
@@ -801,6 +865,59 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
 
     def _increment_content_block_index(self):
         self.current_content_block_index += 1
+
+    @staticmethod
+    def _is_empty_input_json_delta(processed_chunk: Any) -> bool:
+        """True if ``processed_chunk`` is an ``input_json_delta`` with no JSON.
+
+        Used to drop the no-op tool-argument delta produced by a first chunk
+        that only carried the tool name/id (empty arguments).
+        """
+        return (
+            isinstance(processed_chunk, dict)
+            and processed_chunk.get("type") == "content_block_delta"
+            and isinstance(processed_chunk.get("delta"), dict)
+            and processed_chunk["delta"].get("type") == "input_json_delta"
+            and not processed_chunk["delta"].get("partial_json")
+        )
+
+    @staticmethod
+    async def _achain_first(first_chunk: Any, rest: AsyncIterator) -> AsyncIterator:
+        """Yield ``first_chunk`` then the remainder of an async stream.
+
+        Async counterpart of ``itertools.chain([first], rest)``, used to feed a
+        peeked first chunk back into the ``async for`` consumption loop.
+        """
+        yield first_chunk
+        async for item in rest:
+            yield item
+
+    def _initial_content_block_start_event(self, chunk: "ModelResponseStream") -> dict:
+        """
+        Build the very first ``content_block_start`` event using the *actual*
+        type of the first chunk (text / thinking / tool_use) instead of
+        assuming ``text``.
+
+        Bedrock Converse with extended thinking emits a ``thinking`` block as
+        the first content block. Hard-coding the initial block to ``text`` made
+        the subsequent ``thinking_delta`` arrive on a block the client believed
+        was text, which strict clients (e.g. Claude Code) reject with
+        "Content block is not a text block". See
+        https://github.com/BerriAI/litellm/issues/29441.
+
+        This consults ``_should_start_new_content_block`` so ``current_content_block_type``
+        and ``current_content_block_start`` are set to the real first block, and
+        emits the start at the current index (no increment — this *is* the
+        first block).
+        """
+        # Sets self.current_content_block_type / self.current_content_block_start
+        # to reflect this chunk's block type.
+        self._should_start_new_content_block(chunk)
+        return {
+            "type": "content_block_start",
+            "index": self.current_content_block_index,
+            "content_block": self.current_content_block_start,
+        }
 
     def _should_start_new_content_block(self, chunk: "ModelResponseStream") -> bool:
         """
